@@ -1,0 +1,10 @@
+--- a/src/stm32/Kconfig
++++ b/src/stm32/Kconfig
+@@ -233,6 +233,7 @@
+ 
+ config FLASH_BOOT_ADDRESS
+     hex
++    default 0x8008000 if STM32_FLASH_START_10000
+     default 0x8000000
+ 
+ config RAM_START

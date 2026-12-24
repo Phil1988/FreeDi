@@ -1,0 +1,15 @@
+# Python packages FreeDi v3 needs on the printer, in klippy-env.
+# Kept apart from requirements.txt on purpose: Moonraker installs requirements.txt with pip on
+# every update, before FreeDi's start check runs - also on old images (Python 3.11) that stay on
+# v2.10. requirements.txt therefore stays v2.10's list; this file is installed by v3 itself, after
+# the check. The ARM build's load test installs exactly this list (release/build_arm.py).
+# No pymupdf: it is AGPL, and only the PC needs it to draw the icons into the images
+# (seitenbau/drawing.py); the printer gets the finished images (release/page_data.py).
+# No requests since 2026-12-08: seitenbau/httpclient.py talks to Moonraker on a plain socket
+# (14.5 MB RSS saved). v2.10's requirements.txt, which Moonraker installs on every update and
+# which ships beside this file, still lists it for legacy_v2/ on old images.
+pillow
+qrcode
+pyserial
+# No websocket-client since 2026-12-12 (O16): seitenbau/wsclient.py speaks the websocket on a
+# plain socket (importing websocket cost 1.3 MB RSS and pulled in ssl and http.client).

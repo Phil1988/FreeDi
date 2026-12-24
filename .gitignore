@@ -1,0 +1,5 @@
+# Written at run time on the printer, never part of a release. Without this file
+# `git status` in ~/FreeDi is not clean after the first start, and Moonraker's update manager
+# looks at that working copy.
+__pycache__/
+*.pyc

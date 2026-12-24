@@ -1,0 +1,34 @@
+--- a/src/stm32/Kconfig
++++ b/src/stm32/Kconfig
+@@ -197,6 +197,7 @@
+     default 0x8000 if MACH_STM32G431
+     default 0xa000 if MACH_STM32L412
+     default 0x20000 if MACH_STM32F207
++    default 0xa000 if MACH_STM32F401 && STM32_APP_START_10000
+     default 0x10000 if MACH_STM32F401
+     default 0x20000 if MACH_STM32F4x5 || MACH_STM32F446
+     default 0x24000 if MACH_STM32G0Bx
+@@ -487,12 +488,15 @@
+ 
+ config FLASH_START
+     hex
++    default 0x8008000 if STM32_APP_START_10000
+     default 0x8000000
+ 
+ choice
+     prompt "Application start offset"
+     config STM32_APP_START_20000
+         bool "128KiB offset" if MACH_STM32H7
++    config STM32_APP_START_10000
++        bool "64KiB offset" if MACH_STM32F4
+     config STM32_APP_START_8000
+         bool "32KiB offset" if MACH_STM32F2 || MACH_STM32F4
+     config STM32_APP_START_4000
+@@ -505,6 +509,7 @@
+ 
+ config LAUNCH_APP_ADDRESS
+     hex
++    default 0x8010000 if STM32_APP_START_10000
+     default 0x8020000 if STM32_APP_START_20000
+     default 0x8008000 if STM32_APP_START_8000
+     default 0x8004000 if STM32_APP_START_4000

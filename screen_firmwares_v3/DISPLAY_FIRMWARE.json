@@ -1,0 +1,12 @@
+{
+ "firmware_built": {
+  "freediclassic": "2026-12-22 20:14",
+  "tjc43_landscape/freediclassic": "2026-12-22 20:14",
+  "tjc43_portrait/freediclassic": "2026-12-22 20:14"
+ },
+ "files": {
+  "tjc43_landscape_v3.00.tft": "937a36c843b0f62ba1c66756d1afa639e82c03ae73bfb4704226abc6927a4477",
+  "tjc43_portrait_v3.00.tft": "d369411ba370201d8fc51e34a33d7287e9a2370041c82c91323e8e1fb614e721",
+  "tjc50_landscape_v3.00.tft": "11426201c0f2da0d31dc9533eb2017bffc4edf4600d9339140786ca92841c43d"
+ }
+}

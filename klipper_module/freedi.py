@@ -1,3 +1,6 @@
+# Copyright (C) 2024-2026 Phil1988 (C0co)
+# This file may be distributed under the terms of the GNU GPLv3 license.
+#
 # FreeDi Module for Klipper
 # This module registers a custom [FreeDi] section in the printer.cfg file
 # and loads the associated parameters.
@@ -52,6 +55,14 @@ class FreeDi:
         # Enable visual feedback on touch events
         self.touch_acoustic_feedback = config.get('touch_acoustic_feedback', 'True')
 
+        # FreeDi v3: display language and emergency-stop confirmation (the menus write them)
+        self.language = config.get('language', 'en')
+        self.estop_confirm = config.get('estop_confirm', 'False')
+        # Every other option of [freedi] belongs to FreeDi, not to Klipper: read it, so a
+        # setting a later FreeDi adds never stops Klipper ("Option ... is not valid").
+        for option in config.get_prefix_options(''):
+            config.get(option)
+
 
         # Log the loaded parameters (for debugging purposes)
         self.log_info(f"FreeDi loaded: printer_model={self.printer_model}, "
@@ -64,6 +75,56 @@ class FreeDi:
 
 # Klipper initialization function
 # This function is called when the [FreeDi] section is found in the printer.cfg
+def guard_clock_sync():
+    # If the "get_uptime" request is retransmitted while Klipper connects to an MCU, the answer
+    # has no send time (0). Klipper uses it anyway, estimates a wrong MCU clock and stops with
+    # "Timer too close". Ask again for an answer with a time. After 5 tries, on any error and on
+    # a Klipper that looks different everything is as without this function.
+    try:
+        import clocksync
+        original = clocksync.ClockSync.connect
+        if getattr(original, 'freedi_guard', False):
+            return  # Klipper restarts in the same process
+
+        def connect(self, serial):
+            try:
+                send = serial.send_with_response
+                pause, monotonic = self.reactor.pause, self.reactor.monotonic
+
+                def send_with_time(msg, response, *args, **kwargs):
+                    first = params = send(msg, response, *args, **kwargs)
+                    try:
+                        tries = 0
+                        while (msg == 'get_uptime' and params['#sent_time'] == 0
+                               and tries < 5):
+                            tries += 1
+                            pause(monotonic() + 0.050)
+                            params = send(msg, response, *args, **kwargs)
+                        if tries:
+                            logging.info("FreeDi: get_uptime was retransmitted, asked again"
+                                         " %d times, send time %.3f",
+                                         tries, params['#sent_time'])
+                        return params if params['#sent_time'] else first
+                    except Exception:
+                        logging.exception("FreeDi: asking for get_uptime again failed")
+                        return first
+
+                serial.send_with_response = send_with_time
+            except Exception:
+                logging.exception("FreeDi: clock sync guard not active")
+                return original(self, serial)
+            try:
+                return original(self, serial)
+            finally:
+                del serial.send_with_response  # the method of the class again
+
+        connect.freedi_guard = True
+        clocksync.ClockSync.connect = connect
+    except Exception:
+        logging.exception("FreeDi: clock sync guard not installed")
+
+
 def load_config(config):
+    guard_clock_sync()
     return FreeDi(config)
 
