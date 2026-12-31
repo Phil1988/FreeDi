@@ -45,13 +45,15 @@ from .httpclient import HttpError, Session
 from .wsclient import WebSocketClient
 
 from mmu.controller import CommandResult
+from mmu.setup_rescue import Nozzle
 
 from .notices import TITLE_WIFI_FAILED, TITLE_WIFI_OK, WIFI, Notices
 from .printer import (  # noqa: F401  (_level for a later WLAN list)
     SHUTDOWN_S, SYMBOL, _duration, _duration_seconds, _level, connection_text, console_namespace,
-    equipment_namespace, limits_namespace, position_texts, presets_namespace, print_progress, remaining_seconds,
-    results_namespace, screws_namespace, system_text, wlan_text)
-from . import roles
+    LAYER_INFO_MACRO, bed_free_namespace, equipment_namespace, exclude_namespace, layer_pause_namespace, limits_namespace, pause_way_back,
+    position_texts, preset_codes, presets_namespace, print_progress, remaining_seconds,
+    mesh_namespace, results_namespace, screw_count, screws_namespace, system_text, wlan_text, z_motors)
+from . import load_heat, print_check, print_files, roles
 from .terminal import ConsoleMirror
 
 logger = logging.getLogger(__name__)
@@ -68,6 +70,12 @@ OBJECTS = {
     # Results of SHAPER_CALIBRATE and PID_CALIBRATE for `kal_laeuft`: only this one field - the
     # whole `configfile` object would carry the full config on every update. Read only.
     "configfile": ["save_config_pending_items"],
+    # The measured points for `kal_netz` (P-054), not the interpolated mesh.
+    "bed_mesh": ["probed_matrix"],
+    # The layer a pause is set for (P-219). Without FreeDi's macro Klipper answers with nothing.
+    LAYER_INFO_MACRO: ["pause_layer"],
+    # The parts of the print (P-208); nothing without `[exclude_object]`.
+    "exclude_object": None,
 }
 
 
@@ -85,7 +93,11 @@ RESCAN_RETRY_S = 3.0
 #: 1.5 s): mounting a USB stick first creates `gcodes/usb<n>` (one event) and mounts a moment
 #: later - read at once, the folder would still be empty. Several events in a row read once.
 FILELIST_DELAY_S = 1.5
+#: How long an answer of ``toolhead_unset`` (reads printer.cfg) is kept.
+TOOLHEAD_ASK_S = 5.0
 FILES_EVERY_S = 10.0
+#: While another folder is open: how often the top level is read, for its free space.
+FREE_EVERY_S = 60.0
 #: Moonraker's file list does not change without an event; the 10 s reading stays as a fallback
 #: for events that never come (a stick mounted while the socket was down).
 VERSION_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VERSION")
@@ -93,6 +105,9 @@ VERSION_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 JOB_META = ("gcode_start_byte", "gcode_end_byte", "estimated_time")
 FREEDI_INTERNAL = {"SHUTDOWN", "REBOOT", "NET_REFRESH", "WLAN_SCAN", "WLAN_CONNECT",
                  "WLAN_DISCONNECT"}
+#: Commands that would cut off a running flash of the mainboard or toolhead (`Moonraker.refuses`).
+CUTS_A_FLASH = {"SHUTDOWN", "REBOOT", "RESTART", "FIRMWARE_RESTART"}
+FLASH_RUNS = "Not while firmware is written"
 
 
 def _meta_line(name: str, m: dict) -> tuple:
@@ -166,9 +181,13 @@ class Moonraker(ConsoleMirror):
         self._ws: Any = None
         self._objects: list[str] | None = None      # printer.objects.list after connecting
         self._subscribed: dict | None = None       # what the last subscribe asked for
-        self._equipment: list[str] | None = None    # role objects of the last subscribe
+        self._equipment: dict[str, list[str] | None] | None = None   # role objects of the last subscribe
         self.section: dict[str, str] = {}           # [freedi] of freedi.cfg, from live.py (roles)
         self.settings: dict[str, dict] = {}         # `max_temp` per section of configfile.settings
+        self.screw_count = screw_count(None)        # screws of [screws_tilt_adjust]
+        self.z_motors: tuple[str, ...] = ()         # `printer.z_motors`
+        self.way_back: bool | None = None           # `printer.pause_way_back`, None before the config was read
+        self.hotend_timer = self.resume_heats = False       # `load_heat.py`, from Klipper's config as well
         self.wlan: list[tuple[str, int, bool]] = []      # (SSID, signal 0-100, encrypted)
         self.network = NS(wlan="-", lan="-", ip=host, wlan_ip="-", eth_ip="-")
         self.url = f"http://{host}:{port}"
@@ -190,6 +209,9 @@ class Moonraker(ConsoleMirror):
         # something the display shows; `live.py` wakes the runtime with it (plan step O5).
         self.on_change: Callable[[], None] | None = None
         self.klippy: str | None = None    # "shutdown"/"disconnected" from notify_klippy_*
+        # `host.printer_config.toolhead_unset`, only on the printer (`live.py`), else None (P-020).
+        self.toolhead_unset: Callable[[], bool] | None = None
+        self._toolhead_until, self._toolhead_unset = 0.0, False
         self.console = ""
         self.system = ("", 0.0)   # ("aus" | "neu", start) after SHUTDOWN / REBOOT, for the countdown
         self.log: list[str] = []
@@ -200,13 +222,21 @@ class Moonraker(ConsoleMirror):
         # Klipper's command help (`/printer/gcode/help`) for the preset names; None until read.
         self.macros: dict[str, str] | None = None
         self.preset_names: dict[int, str] = {}     # `presetN_name` of [freedi], from live.py
+        self.preset_own: dict[str, str] = {}       # `presetN_own_*`, from live.py and `material_live.py`
+        self.preset_codes: dict[int, str] | None = None     # the preset macros' text; None until read
         self.wifi_busy = False                     # WLAN_CONNECT running (`network.busy`)
         self._files_due: float | None = None       # read the folder again at this time
         self.folder_cache: dict[str, tuple[float, list]] = {}
+        self.folder_names: dict[str, set[str]] = {}     # every file, also those the list leaves out
+        self.free: dict[str, int] = {}          # free bytes where the folder lies (USB: the stick)
+        self._reprint = ""                      # file whose existence `file_missing` was asked for
         self.meta: dict[str, tuple] = {}
         # Per file: `gcode_start_byte`, `gcode_end_byte`, `estimated_time` of the metadata, for
         # progress and remaining time of the running print (`print_progress`, Q-VS5).
         self.job_meta: dict[str, dict] = {}
+        # Per file: what `print_check.py` reads; {} when Moonraker has no metadata of it.
+        self.details: dict[str, dict] = {}
+        self._details_first = ""      # the file someone waits for
         self._last_progress = 0.0     # kept for the end page: a cancel sets file_position to 0
         self.with_image: set[str] = set()       # files with an embedded preview image
         self.desired: set[str] = set()
@@ -270,11 +300,12 @@ class Moonraker(ConsoleMirror):
         if not isinstance(state, str):
             return
         with self._lock:
-            again = self.klippy == "disconnected"
+            again = self.klippy == "disconnected" or "webhooks" not in self.status
             self.status.setdefault("webhooks", {}).update(
                 {"state": state, "state_message": str(info.get("state_message", ""))})
             self.klippy = None
-            self.connected = state == "ready"
+            # After a break the values are still the old ones: the new subscription connects.
+            self.connected = state == "ready" and not again
         if again and self._ws is not None:
             self.on_open(self._ws)
 
@@ -318,16 +349,29 @@ class Moonraker(ConsoleMirror):
         self._ws = None
         with self._lock:
             self.connected = False
+            # Klipper may be gone as well, and no notification says so then (P-203): what waits
+            # for SAVE_CONFIG is unknown until the new subscription answers. Klipper's state too: the
+            # old "ready" made any later message count as connected. And what `notify_klippy_*`
+            # said is as old: the new subscription tells whether Klippy is there.
+            self.status.pop("configfile", None)
+            self.status.pop("webhooks", None)
+            self.klippy = None
         if self.on_change is not None:
             self.on_change()
+
+    def _wanted_equipment(self) -> dict[str, list[str] | None]:
+        """The role objects, and of ``RESUME`` only the temperature (its state changes with every pause)."""
+        equipment: dict[str, list[str] | None] = dict.fromkeys(self.roles().subscriptions())
+        if load_heat.RESUME_OBJECT in (self._objects or ()):
+            equipment[load_heat.RESUME_OBJECT] = ["etemp"]
+        return equipment
 
     def _subscribe(self, extra: dict) -> None:
         """Moonraker replaces a subscription with every request, so the base objects always
         come along."""
         self._subscribed = dict(extra)
-        self._equipment = self.roles().subscriptions()
-        equipment = {obj: None for obj in self._equipment}
-        self._rpc("printer.objects.subscribe", {"objects": {**OBJECTS, **equipment, **extra}},
+        self._equipment = self._wanted_equipment()
+        self._rpc("printer.objects.subscribe", {"objects": {**OBJECTS, **self._equipment, **extra}},
                   SUBSCRIBE_ID)
 
     def check_subscription(self) -> None:
@@ -342,7 +386,7 @@ class Moonraker(ConsoleMirror):
         if self._ws is None or self._objects is None:
             return
         wanted = dict(sink.wanted()) if sink is not None else {}
-        equipment = self.roles().subscriptions()
+        equipment = self._wanted_equipment()
         if wanted != self._subscribed or equipment != self._equipment:
             self._subscribe(wanted)
 
@@ -372,8 +416,23 @@ class Moonraker(ConsoleMirror):
                 # Emergency stop (M112) or shutdown: the motors are off and Klipper pushes no
                 # `homed_axes` update any more - the cached reference would show a stale position.
                 self.status.setdefault("toolhead", {})["homed_axes"] = ""
+                if method == "notify_klippy_disconnected":
+                    # The process is gone, and with it every value not saved yet. `_klippy_state`
+                    # may report "ready" before the new subscription answers.
+                    self.status.pop("configfile", None)
+        elif rpc_id == SUBSCRIBE_ID and "result" not in data:
+            # Moonraker answers, Klippy does not (503 "Klippy Host not connected"): right after a
+            # restart of Moonraker, or Klipper went away with it. Nothing is subscribed then;
+            # `_klippy_state` asks until Klippy answers and subscribes again.
+            with self._lock:
+                self.connected = False
+                self.klippy = "disconnected"
+            self.first_status.set()
         elif rpc_id == SUBSCRIBE_ID:
-            self._merge(data.get("result", {}).get("status", {}))
+            status = data["result"].get("status", {})
+            if "webhooks" in status:
+                self.klippy = None      # as `state` in it says, whatever was told before
+            self._merge(status)
         elif rpc_id == OBJECTS_LIST_ID:
             self._object_list(data.get("result", {}).get("objects"))
         elif rpc_id == CONFIG_ID:
@@ -384,7 +443,14 @@ class Moonraker(ConsoleMirror):
                 with self._lock:
                     self.settings = {k: {"max_temp": v["max_temp"]} for k, v in settings.items()
                                      if isinstance(v, dict) and "max_temp" in v}
-            if config is not None and self.mmu_sink is not None and "mmu" in self._objects:
+                    self.preset_codes = preset_codes(settings)
+                    self.way_back = pause_way_back(settings)
+                    self.hotend_timer = load_heat.timer_known(settings)
+                    self.resume_heats = load_heat.resume_heats(settings)
+                    self.screw_count = screw_count(settings)
+                    self.z_motors = z_motors(settings)
+            # No list: `on_open` ran again (Klipper got ready) while this answer was on its way. The new list asks again.
+            if config is not None and self.mmu_sink is not None and "mmu" in (self._objects or ()):
                 self.mmu_sink.on_status("configfile", config)
         if self.on_change is not None and (method is not None or rpc_id == SUBSCRIBE_ID):
             self.on_change()
@@ -405,10 +471,10 @@ class Moonraker(ConsoleMirror):
     def _object_list(self, objects: Any) -> None:
         if not isinstance(objects, list):
             return
-        self._objects = [str(o) for o in objects]
+        self._objects = known = [str(o) for o in objects]
         sink = self.mmu_sink
         if sink is not None:
-            sink.on_object_list(self._objects)
+            sink.on_object_list(known)      # `on_open` in the polling thread may forget the list meanwhile
         # Read once per object list, not subscribed: it is large and only changes with a Klipper
         # restart. The heater limits (`limit`, U12) need it on every printer, the MMU its boxes.
         self._rpc("printer.objects.query", {"objects": {"configfile": ["settings"]}}, CONFIG_ID)
@@ -450,6 +516,44 @@ class Moonraker(ConsoleMirror):
             state = self.status.get("print_stats", {}).get("state")
         return state == "printing"
 
+    def print_paused(self) -> bool:
+        """Klipper has a paused print: it still needs its temperatures."""
+        with self._lock:
+            return self.status.get("print_stats", {}).get("state") == "paused"
+
+    @property
+    def resume_temp(self) -> float:
+        """What FreeDi's ``RESUME`` heats to after this pause; 0 with a macro that does not say."""
+        with self._lock:
+            return float(self.status.get(load_heat.RESUME_OBJECT, {}).get("etemp") or 0.0)
+
+    def nozzle(self) -> Nozzle | None:
+        """Target of the hotend; ``None`` until Klipper reported it together with the print's state
+        (one subscription), so nobody cools a print that is only not known yet."""
+        with self._lock:
+            target = self.status.get("extruder", {}).get("target")
+            if target is None or "state" not in self.status.get("print_stats", {}):
+                return None
+            busy = self.status.get("idle_timeout", {}).get("state") == "Printing"
+        return Nozzle(float(target), busy)
+
+    def gcode_since(self, at: float) -> list[str] | None:
+        """Every client's G-code since ``at`` (epoch), from Moonraker's store: it starts empty with
+        Moonraker. ``None`` if it cannot be read. Runtime thread, hence the short timeout."""
+        try:
+            r = self.s.get(f"{self.url}/server/gcode_store", params={"count": 1000}, timeout=2)
+            if r.status_code != 200:
+                return None
+            return [str(e["message"]) for e in r.json()["result"]["gcode_store"]
+                    if e["type"] == "command" and e["time"] >= at]
+        except (HttpError, KeyError, TypeError, ValueError):
+            return None
+
+    def pending_known(self) -> bool:
+        """Klipper told since the last connect what waits for SAVE_CONFIG (`results`)."""
+        with self._lock:
+            return "save_config_pending_items" in self.status.get("configfile", {})
+
     def db_get(self, key: str) -> Any:
         """Item of the Moonraker database, namespace `freedi`; `None` if missing. Called in the
         runtime thread, hence the short timeout."""
@@ -462,19 +566,54 @@ class Moonraker(ConsoleMirror):
         except (HttpError, KeyError, ValueError):
             return None
 
-    def db_set(self, key: str, value: Any) -> None:
-        """Write an item in the background; read-only: only logged."""
+    def db_lookup(self, key: str) -> tuple[bool, Any]:
+        """``(answered, value)`` of a database item: ``(True, None)`` when there is none (404),
+        ``(False, None)`` when Moonraker gave no usable answer - whoever would start anew without
+        an entry (`maintenance_live.py`) must not take the one for the other. Not for the runtime
+        thread."""
+        try:
+            r = self.s.get(f"{self.url}/server/database/item",
+                           params={"namespace": DB_NAMESPACE, "key": key}, timeout=5)
+            if r.status_code == 404:
+                return True, None
+            if r.status_code != 200:
+                return False, None
+            return True, r.json()["result"]["value"]
+        except (HttpError, KeyError, TypeError, ValueError):
+            return False, None
+
+    def print_seconds(self) -> float | None:
+        """Print time of all jobs in Moonraker's history, ``None`` without an answer (also with
+        ``[history]`` switched off). Not for the runtime thread."""
+        try:
+            return float(self._get("/server/history/totals")["job_totals"]["total_print_time"])
+        except (HttpError, KeyError, TypeError, ValueError):
+            return None
+
+    def db_set(self, key: str, value: Any, done: Callable[[bool], None] | None = None) -> None:
+        """Write an item in the background; read-only: only logged.
+
+        :param done: gets whether Moonraker saved it, in that background thread."""
         if self.mmu_read_only:
             self.log = [*self.log, f"DB {key} (nur protokolliert)"][-30:]
+            if done is not None:
+                done(True)
             return
 
         def post() -> None:
+            saved = False
             try:
-                self.s.post(f"{self.url}/server/database/item",
-                            json={"namespace": DB_NAMESPACE, "key": key, "value": value},
-                            timeout=5)
+                r = self.s.post(f"{self.url}/server/database/item",
+                                json={"namespace": DB_NAMESPACE, "key": key, "value": value},
+                                timeout=5)
+                saved = r.status_code == 200
+                if not saved:
+                    logger.warning(f"Moonraker database {key}: HTTP {r.status_code}")
             except HttpError as e:
                 logger.warning(f"Moonraker database {key}: {e}")
+            finally:
+                if done is not None:
+                    done(saved)
 
         threading.Thread(target=post, name="moonraker-db", daemon=True).start()
 
@@ -561,6 +700,9 @@ class Moonraker(ConsoleMirror):
         """SHUTDOWN, REBOOT, NET_REFRESH, WLAN_* - in the background, the operation does not wait."""
         word = text.split(None, 1)[0].upper()
         if word in ("SHUTDOWN", "REBOOT"):
+            if self.refuses(text):          # a flash began since the tap
+                self.system, self.console = ("", 0.0), FLASH_RUNS
+                return
             try:
                 r = self.s.post(f"{self.url}/machine/{'shutdown' if word == 'SHUTDOWN' else 'reboot'}",
                                 timeout=10)
@@ -577,10 +719,18 @@ class Moonraker(ConsoleMirror):
             ssid = re.search(r'SSID="(.*?)"(?=\s+PASSWORD=|\s*$)', text)
             pw = re.search(r'PASSWORD="(.*)"\s*$', text)
             if ssid:
-                args = ["dev", "wifi", "connect", ssid[1]] + (["password", pw[1]] if pw and pw[1] else [])
                 self.wifi_busy = True
                 try:
-                    ok = bool(self._nmcli(*args, timeout=60))
+                    if pw and pw[1]:
+                        # Never as an argument of nmcli, it would show in the process list.
+                        # FreeDi.service runs as root, which may write the profile.
+                        from host.wifi import Network
+
+                        network = Network()
+                        ok = network.connect(ssid[1], pw[1], network.security(ssid[1]), timeout=60)
+                    else:
+                        # Open network, or the password saved in an existing profile.
+                        ok = bool(self._nmcli("dev", "wifi", "connect", ssid[1], timeout=60))
                 finally:
                     self.wifi_busy = False
                 # Result on the question popup, in the chosen language (UI gap M3); the console
@@ -614,39 +764,120 @@ class Moonraker(ConsoleMirror):
                 if item.get("root", "gcodes") == "gcodes" and item.get("path"):
                     self.meta.pop(item["path"], None)
                     self.job_meta.pop(item["path"], None)
+                    self.details.pop(item["path"], None)
                     self.with_image.discard(item["path"])
         self._files_due = time.monotonic() + FILELIST_DELAY_S
+
+    def _read_folder(self, folder: str, every: float) -> None:
+        """Read one folder if its list is older than ``every`` seconds."""
+        old = self.folder_cache.get(folder)
+        if old and time.monotonic() - old[0] <= every:
+            return
+        try:
+            answer = self.s.get(self.url + "/server/files/directory",
+                                params={"path": print_files.folder_param(folder)}, timeout=3)
+            if folder and answer.status_code in (400, 404):
+                # The stick is out or the folder deleted: its files are gone, not just not read.
+                self.folder_cache[folder] = (time.monotonic(), ([], []))
+                self.folder_names[folder] = set()
+                self.free.pop(folder, None)
+                return
+            answer.raise_for_status()
+            r = answer.json()["result"]
+            files = sorted(r.get("files", []), key=lambda f: -f.get("modified", 0))
+            dirs = [d["dirname"] for d in r.get("dirs", []) if not d["dirname"].startswith(".")]
+            entries = [d for d in files if d["filename"].endswith(".gcode")]
+            free = (r.get("disk_usage") or {}).get("free")
+            if isinstance(free, (int, float)):
+                self.free[folder] = int(free)
+            self.folder_names[folder] = {d["filename"].lower() for d in files}
+            self.folder_cache[folder] = (time.monotonic(), (dirs, entries))
+        except (HttpError, KeyError, TypeError, ValueError):
+            pass
+
+    def file_missing(self, path: str) -> bool:
+        """Whether ``path`` is known to be gone ("Reprint"); the polling thread looks. False also
+        while nobody knows."""
+        self._reprint = path
+        folder, name = print_files.split_path(path)
+        # Klipper prints "X.GCODE" and others too, but whether Moonraker lists those is not sure.
+        if not name.endswith(".gcode") or folder not in self.folder_names:
+            return False
+        return name.lower() not in self.folder_names[folder]
+
+    def file_details(self, path: str) -> dict | None:
+        """The metadata `print_check.py` reads, None while they are not read yet - then they are
+        fetched before those of the list."""
+        self._details_first = path
+        self.desired.add(path)
+        return self.details.get(path)
+
+    def delete_file(self, file: NS, done: print_files.Done) -> None:
+        """Delete ``file`` in the background; ``done(answer, text)`` in that thread, see
+        `print_files.delete`."""
+        if self.mmu_read_only:
+            done("refused", "Nur lesen")
+            return
+
+        def run() -> None:
+            answer = "unknown", ""
+            try:
+                answer = print_files.delete(self.s, self.url, file)
+            finally:
+                folder, name = print_files.split_path(file.path)
+                if answer[0] == "ok":
+                    old = self.folder_cache.get(folder)
+                    if old:
+                        self.folder_cache[folder] = (old[0], (old[1][0], [
+                            f for f in old[1][1] if f["filename"] != name]))
+                    self.folder_names.get(folder, set()).discard(name.lower())
+                    self.desired.discard(file.path)
+                    self.meta.pop(file.path, None)
+                    self.job_meta.pop(file.path, None)
+                    self.details.pop(file.path, None)
+                    self.with_image.discard(file.path)
+                self._files_due = time.monotonic()
+                done(*answer)
+                if self.on_change is not None:
+                    self.on_change()
+
+        threading.Thread(target=run, name="file-delete", daemon=True).start()
 
     def _files(self) -> None:
         folder = self.folder
         if self._files_due is not None and time.monotonic() >= self._files_due:
             self._files_due = None
-            self.folder_cache.clear()
-        old = self.folder_cache.get(folder)
-        if not old or time.monotonic() - old[0] > FILES_EVERY_S:
-            path = "gcodes" + (f"/{folder}" if folder else "")
-            try:
-                r = self._get("/server/files/directory", path=path)
-                files = sorted(r.get("files", []), key=lambda f: -f.get("modified", 0))
-                dirs = [d["dirname"] for d in r.get("dirs", []) if not d["dirname"].startswith(".")]
-                entries = [d for d in files if d["filename"].endswith(".gcode")]
-                self.folder_cache[folder] = (time.monotonic(), (dirs, entries))
-            except (HttpError, KeyError, ValueError):
-                pass
-        for name in list(self.desired - set(self.meta))[:4]:
+            # Stale, not empty: the open page keeps its files until the new list is there.
+            for name, (_, content) in list(self.folder_cache.items()):
+                self.folder_cache[name] = (float("-inf"), content)
+        self._read_folder(folder, FILES_EVERY_S)
+        self._read_folder("", FILES_EVERY_S if not folder else FREE_EVERY_S)
+        if self._reprint:
+            self._read_folder(print_files.split_path(self._reprint)[0], FILES_EVERY_S)
+        missing = sorted(self.desired - set(self.meta), key=lambda name: name != self._details_first)
+        for name in missing[:4]:
             try:
                 m = self._get("/server/files/metadata", filename=name)
                 self.meta[name] = _meta_line(name.rsplit("/", 1)[-1], m)
                 self.job_meta[name] = {k: m.get(k) for k in JOB_META}
+                self.details[name] = {k: m[k] for k in print_check.FIELDS if m.get(k)}
                 if m.get("thumbnails"):
                     self.with_image.add(name)
             except (HttpError, KeyError, ValueError):
                 self.meta[name] = _meta_line(name.rsplit("/", 1)[-1], {})
+                self.details[name] = {}
+            if name == self._details_first and self.on_change is not None:
+                self.on_change()
 
     def _send(self) -> None:
         while True:
             script, callback = self._gcode.get()
             result = CommandResult(ok=True)
+            if self.refuses(script):        # it waited in the queue while a flash began
+                self.console = FLASH_RUNS
+                if callback is not None:
+                    callback(CommandResult(ok=False, status_code=None, error=FLASH_RUNS))
+                continue
             try:
                 r = self.s.post(f"{self.url}/printer/gcode/script", params={"script": script},
                                 timeout=600)
@@ -665,7 +896,24 @@ class Moonraker(ConsoleMirror):
                 callback(result)
 
     # ------------------------------------------------------------------ for the runtime
+    @staticmethod
+    def refuses(text: str) -> bool:
+        """Whether ``text`` would cut off the flash of the mainboard or toolhead that runs now
+        (`host.mcu_flash.writing`); the runtime then says "Please wait". The flash stops and starts
+        Klipper itself and does not come through here. The emergency stop is never refused: while
+        Klipper runs it stops the printer as always, while Klipper is stopped for the flash it
+        reaches nobody and nothing moves."""
+        if not any(line.split(None, 1)[0].upper() in CUTS_A_FLASH
+                   for line in text.splitlines() if line.strip()):
+            return False
+        from host import mcu_flash
+
+        return mcu_flash.writing()
+
     def gcode(self, text: str) -> None:
+        if self.refuses(text):
+            self.console = FLASH_RUNS
+            return
         # In the menu some FreeDi functions appear as pseudo G-code. Klipper does not know them, and
         # in the live test the printer should neither shut down nor change the WLAN - in the beta on
         # the printer (`real`) it should. Before the log, because WLAN_CONNECT carries the password.
@@ -697,9 +945,18 @@ class Moonraker(ConsoleMirror):
         self.log = self.log[-30:]
         self._gcode.put((text, None))
 
+    def gcode_answer(self, text: str, callback: Callable) -> None:
+        """Like :meth:`gcode` for plain G-code; ``callback(CommandResult)`` once Klipper has run it
+        (status 200), refused it (400) or nobody knows (None). Called in the G-code thread."""
+        self.log = [*self.log, text][-30:]
+        self._gcode.put((text, callback))
+
     def _restart_klipper_service(self) -> None:
         """``/machine/services/restart?service=klipper`` - Moonraker restarts the unit, which
         works without Klippy (`klipper` is in Moonraker's default service list). Own thread."""
+        if self.refuses("RESTART"):
+            self.console = FLASH_RUNS
+            return
         try:
             r = self.s.post(f"{self.url}/machine/services/restart", params={"service": "klipper"},
                             timeout=30)
@@ -751,11 +1008,23 @@ class Moonraker(ConsoleMirror):
 
     def _connection(self, s: dict) -> NS:
         """Connection page: our translatable text for the state, Klipper's message as detail."""
-        if not s or self._ws is None:
+        if self._ws is None or not (s or self.klippy):
             return connection_text("unreachable")
         hooks = s.get("webhooks", {})
-        state = self.klippy if self.klippy and hooks.get("state") == "ready" else hooks.get("state")
-        return connection_text(state, hooks.get("state_message", ""))
+        state = (self.klippy if self.klippy and hooks.get("state", "ready") == "ready"
+                 else hooks.get("state"))
+        return connection_text(state, hooks.get("state_message", ""),
+                               state == "error" and self._toolhead_missing())
+
+    def _toolhead_missing(self) -> bool:
+        """:attr:`toolhead_unset`, read again after :data:`TOOLHEAD_ASK_S`: the namespace is built
+        many times a second, and the wizard may fill the line in meanwhile."""
+        if self.toolhead_unset is None:
+            return False
+        now = time.monotonic()
+        if now >= self._toolhead_until:
+            self._toolhead_until, self._toolhead_unset = now + TOOLHEAD_ASK_S, self.toolhead_unset()
+        return self._toolhead_unset
 
     def _system(self) -> NS:
         """Countdown of `shutting_down`. Without `real` the printer keeps running: the live test
@@ -797,7 +1066,9 @@ class Moonraker(ConsoleMirror):
 
     def namespace(self, file_page: int, selection: int, wlan_page: int = 0,
                    wlan_choice: int = 0, folder: str = "", alpha: bool = False,
-                   per_page: int = 8) -> dict:
+                   per_page: int = 8, chosen: str = "") -> dict:
+        # `chosen`: path of the file on `start_druck`. Its place in the list changes with every
+        # upload, then `selection` alone would show and start another file.
         with self._lock:
             s = self.status
             connected = self.connected
@@ -844,7 +1115,7 @@ class Moonraker(ConsoleMirror):
         ns = {
             **heat,
             "fan": NS(speed=o("fan", "speed"), percent=o("fan", "speed") * 100, available=True),
-            **equipment_namespace(r, self._objects, read),
+            **equipment_namespace(r, self._objects, read, self.way_back),
             # z_max: Klipper's Z travel (`axis_maximum`); 0 = not known yet, `menues/move.py`
             # locks "bed down" then (Q-VS7).
             "toolhead": NS(x=pos[0], y=pos[1], z=pos[2], homed_axes=homed,
@@ -858,12 +1129,17 @@ class Moonraker(ConsoleMirror):
                         z=o("manual_probe", "z_position", 0.0) or 0.0),
             # "Printing" while any G-code runs, also outside a print (Klipper's idle_timeout).
             "busy": o("idle_timeout", "state", "Idle") == "Printing",
-            "screws": screws_namespace(o("screws_tilt_adjust", "results", None)),
+            "screws": screws_namespace(o("screws_tilt_adjust", "results", None), self.screw_count),
+            "bed_free": bed_free_namespace(self.z_motors),
             "results": results_namespace(o("configfile", "save_config_pending_items", None)),
+            "mesh": mesh_namespace(o("bed_mesh", "probed_matrix", None)),
             "motion_report": NS(live_extruder_velocity=o("motion_report", "live_extruder_velocity", 0.0)),
             "connected": connected,
-            **presets_namespace(self.macros, self.preset_names),
-            "print_job": NS(state=state, file=file.rsplit("/", 1)[-1].removesuffix(".gcode"),
+            "print_job": NS(state=state,
+                        # False from the start until the first extrusion (homing, heating, mesh):
+                        # Klipper counts `print_duration` only from there.
+                        laying=duration > 0, file=file.rsplit("/", 1)[-1].removesuffix(".gcode"),
+                        seconds=shown_duration,
                         preview=self.image(file), path=file, percent=progress * 100, progress=progress,
                         duration=_duration_seconds(shown_duration),
                         remaining=_duration_seconds(remaining),
@@ -874,6 +1150,8 @@ class Moonraker(ConsoleMirror):
                         filament_m=(ps.get("filament_used", 0) or 0) / 1000, material=meta[5],
                         speed=o("gcode_move", "speed_factor", 1) * 100,
                         flow=o("gcode_move", "extrude_factor", 1) * 100),
+            "exclude_object": exclude_namespace(s.get("exclude_object"), min(maxi[:2])),
+            "layer_pause": layer_pause_namespace(self._objects, s.get(LAYER_INFO_MACRO), info, state),
             "console": console_namespace(self.console, o("display_status", "message", "")),
             "network": NS(wlan="-", lan="-", ip=self.host, host=self.host, eth_ip="-", eth_on=False,
                        wlan_ip=self.host, wlan_on=connected, wlan_module=False, wlan_text=self.host,
@@ -881,7 +1159,7 @@ class Moonraker(ConsoleMirror):
                     NS(wlan=self.network.wlan, lan=self.network.lan, ip=self.network.ip,
                        host=socket.gethostname(), eth_ip=self.network.eth_ip,
                        eth_on=self.network.lan == "connected",
-                       wlan_ip=self.network.wlan_ip if self.network.wlan != "-" else "—",
+                       wlan_ip=self.network.wlan_ip if self.network.wlan != "-" else "-",
                        wlan_on=self.network.wlan != "-", wlan_module=True, busy=self.wifi_busy,
                        wlan_text=wlan_text(self.network.wlan, self.network.wlan_ip,
                                            self.network.wlan != "-")),
@@ -891,6 +1169,8 @@ class Moonraker(ConsoleMirror):
             "connection": self._connection(s),
             "system": self._system(),
         }
+        ns.update(presets_namespace(self.macros, self.preset_names, self.preset_own, self.preset_codes,
+                                    ns["limit"], ns["chamber"]))
         dirs, files = self.folder_cache.get(folder, (0, ([], [])))[1]
         head = [NS(name="..", kind="hoch")] if folder else [NS(name=d, kind="ordner") for d in dirs]
         for e in head:
@@ -903,7 +1183,7 @@ class Moonraker(ConsoleMirror):
             item_list.append(NS(name=f["filename"].removesuffix(".gcode"), kind="datei",
                             preview=self.image(path),
                             data=self.meta.get(path) or (f["filename"], "-", "-", "-", 0, "-"),
-                            symbol=0, path=path))
+                            symbol=0, path=path, size=f.get("size"), modified=f.get("modified")))
         ns["files"] = NS(count=max(0, min(per_page, len(item_list) - file_page * per_page)),
                            more=len(item_list) > (file_page + 1) * per_page, folder=folder)
         vacant = NS(name="", kind="leer", preview="", data=None, symbol=0)
@@ -923,15 +1203,26 @@ class Moonraker(ConsoleMirror):
         j = wlan_page * 4 + wlan_choice
         ns["ssid_choice"] = NS(name=wl[j][0] if j < len(wl) else "")
         files_only = [e for e in item_list if e.kind == "datei"]
-        if item_list and 0 <= selection < len(item_list) and item_list[selection].kind == "datei":
+        gone = False
+        if chosen:
+            e = next((f for f in files_only if f.path == chosen), None)
+            if e is None:
+                gone = folder in self.folder_cache
+                name = print_files.split_path(chosen)[1]
+                e = NS(name=name.removesuffix(".gcode"), path=chosen, size=None, modified=None,
+                       data=(name, "-", "-", "-", 0, "-"))
+        elif item_list and 0 <= selection < len(item_list) and item_list[selection].kind == "datei":
             e = item_list[selection]
         else:
             e = files_only[0] if files_only else None
         if e is not None:
             a = self.meta.get(e.path) or e.data
             ns["selection"] = NS(name=e.name, path=e.path, preview=self.image(e.path), duration=a[1], weight=a[2],
-                               length=a[3], layers=a[4], material=a[5])
+                               length=a[3], layers=a[4], material=a[5], size=e.size, modified=e.modified,
+                               gone=gone, free=self.free.get(folder))
         else:
             ns["selection"] = NS(name="", path="", preview="", duration="-", weight="-", length="-",
-                               layers=0, material="-")
+                               layers=0, material="-", size=None, modified=None, gone=False,
+                               free=self.free.get(folder))
+        ns["storage"] = NS(bytes=self.free.get(""), free=print_files.size_text(self.free.get("")))
         return ns

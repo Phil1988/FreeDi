@@ -82,6 +82,10 @@ case "$ACTION" in
                         echo "Mounting FAT32 (vfat)"
                         mount -t vfat -o rw,umask=000 "/dev/$DEVICE" "$MOUNT_POINT" 2>&1 || echo "ERROR: Mount failed" >&2
                         ;;
+                    exfat)
+                        echo "Mounting exFAT"
+                        mount -t exfat -o rw,umask=000 "/dev/$DEVICE" "$MOUNT_POINT" 2>&1 || echo "ERROR: Mount failed" >&2
+                        ;;
                     ntfs)
                         echo "Mounting NTFS"
                         mount -t ntfs-3g -o rw,umask=000 "/dev/$DEVICE" "$MOUNT_POINT" 2>&1 || echo "ERROR: Mount failed" >&2

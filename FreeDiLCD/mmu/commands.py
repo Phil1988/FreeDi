@@ -17,6 +17,7 @@ Copied from FreeDi v2 (branch ``mmu``, ``freedi/mmu/commands.py``) unchanged.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 NAME_MAX = 32  # also the limit of the keyboard page
@@ -62,6 +63,43 @@ def preheat(temp: int) -> str:
     """Heat (without waiting) to the material's temperature before ``MMU_LOAD``, which would
     otherwise take Happy Hare's own default for the bypass."""
     return f"M104 S{temp}"
+
+
+#: Happy Hare's commands that heat by themselves.
+MMU_HEATS = (LOAD, UNLOAD, "MMU_CHANGE_TOOL", "MMU_EJECT")
+
+
+#: Words that never heat: FreeDi's own ones for restart and network (``seitenbau/kit.py::
+#: WITHOUT_KLIPPER``, most of them never reach Klipper) and Klipper's "all heaters off".
+NEVER_HEATS = frozenset((
+    "RESTART", "FIRMWARE_RESTART", "SHUTDOWN", "REBOOT", "NET_REFRESH", "WLAN_SCAN",
+    "WLAN_CONNECT", "WLAN_DISCONNECT", "TURN_OFF_HEATERS"))
+
+
+#: Start or go on with a print: it heats for itself.
+PRINT_STARTS = ("SDCARD_PRINT_FILE", "M24", "RESUME")
+
+
+def heats_nozzle(text: str, known: bool = False) -> bool:
+    """Whether G-code may switch the nozzle on. A macro counts (loading, calibrating, presets):
+    what it does is not known here. Plain G and M commands, ``SET_...`` and the rest of Happy Hare's
+    do not.
+
+    :param known: only what heats for certain, no macro (it may as well be ``LIGHT_ON``)."""
+    for line in text.upper().splitlines():
+        word, _, rest = line.strip().partition(" ")
+        if word in NEVER_HEATS:
+            continue
+        if word in ("M104", "M109", "SET_HEATER_TEMPERATURE", "PID_CALIBRATE"):
+            if "HEATER=" in rest and not re.search(r"HEATER=\"?EXTRUDER", rest):
+                continue
+            target = re.search(r"(?:\bS|\bTARGET=)\s*([\d.]+)", rest)
+            if target is not None and float(target[1]) > 0:
+                return True
+        elif word in MMU_HEATS + PRINT_STARTS or (
+                not known and word and not re.match(r"[GMT]\d|SET_|MMU_", word)):
+            return True
+    return False
 
 
 def select_gate(gate: int) -> str:

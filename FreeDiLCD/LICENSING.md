@@ -35,6 +35,7 @@ the folder `FreeDiLCD/` of a release.
 | `requirements-v3.txt` (at the root of a release, beside `FreeDiLCD/`; in the repository under `release/files/`) | Python packages v3 needs on the printer |
 | `VERSION` (in the release package, written by the release build; in the repository under `release/files/FreeDiLCD/`) | Version of the release; the update steps run once per version |
 | `system/toolhead_serial.sh` (in the release package; in the repository under `release/files/`) | Frees `/dev/ttyS2` for the toolhead on the Q1 Pro and the Plus4 (masks Armbian's login getty) |
+| `system/freedi_setup_command.sh` (in the release package; in the repository under `release/files/`) | Creates the command `freedi-setup` |
 | `system/freedi_report.sh` (in the release package; in the repository under `release/files/`) | `freedi-report`: collects the files a developer needs to look at a problem, with passwords and keys removed |
 
 ## Third-party material

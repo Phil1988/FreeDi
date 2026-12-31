@@ -10,7 +10,7 @@
 #     passwords so that they can be removed from every other text);
 #   * the Moonraker API key and anything else that looks like a password, key or token is replaced
 #     by <removed>; every secret value that was found is also replaced wherever it appears;
-#   * no printer configuration other than freedi.cfg, no G-code files, no photos.
+#   * no G-code files, no photos. Klipper's log can contain the whole printer.cfg.
 # Nothing is changed on the printer; the script only reads. It needs no network.
 #
 # Why it never fails half way: a report is wanted exactly when something is broken, so each step
@@ -172,6 +172,7 @@ tail_of "$DATA/logs/klippy.log"    3000 42_klippy.log.txt
 tail_of "$DATA/logs/moonraker.log" 1500 43_moonraker.log.txt
 tail_of "$DATA/logs/crowsnest.log"  300 44_crowsnest.log.txt
 runsh 45_dmesg.txt "$SUDO dmesg 2>&1 | tail -n 400"
+tail_of "$HOME_DIR/.local/state/freedi/terminal_setup.log" 500 46_terminal_setup.log.txt
 
 # 7. Remove secrets ----------------------------------------------------------------------------
 # Step 1: find the values. They are only read to be removed; they never reach a file as text.

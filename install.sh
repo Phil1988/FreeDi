@@ -59,6 +59,17 @@ python_at_least() {
     [ "$major" -gt "$2" ] || { [ "$major" -eq "$2" ] && [ "$minor" -ge "$3" ]; }
 }
 
+# free_mb PATH... - free megabytes where the PATHs lie, of the fullest one. Nothing if unknown.
+free_mb() {
+    local path kb least=""
+    for path in "$@"; do
+        kb="$(df -Pk "$path" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+        case "$kb" in ''|*[!0-9]*) continue ;; esac
+        if [ -z "$least" ] || [ "$kb" -lt "$least" ]; then least="$kb"; fi
+    done
+    [ -z "$least" ] || echo $((least * 1024 / 1000000))
+}
+
 # install_config_file SRC DST HOME MODE - put one file of config_section/generic in place.
 #   keep:    only if DST is missing. For freedi.cfg: a second run of install.sh must not reset
 #            the user's settings (v2 overwrote them); keys a release adds reach an existing file
@@ -207,12 +218,15 @@ pin_aic8800_dkms() {
 # The macro updater (macro updates between FreeDi releases, page /freedi-macros/ in Mainsail).
 # One pin for both ways: the image build (--vm-image) installs it without asking, an own Armbian
 # and --image-build ask at the start. --no-update-manager: Moonraker gets no update entry for
-# it, it moves on with FreeDi releases only - change the pin here, nowhere else.
+# it, it moves on with FreeDi releases only - change the pin here, nowhere else. Printers that update
+# FreeDi move their clone to this pin on the next start (host/macro_updater.py::follow_pin, which
+# reads these two lines).
 MACRO_UPDATER_REPO=https://github.com/Phil1988/FreeDi-MacroUpdater.git
-MACRO_UPDATER_COMMIT=856aaef16a8b6585613775dcbb6c953980122dc7
+MACRO_UPDATER_COMMIT=3dc8811d4b104163846d2e875dadc54300504c0c
 
 # MACRO_UPDATER_BUNDLE (image build only, install_stack.sh): a git bundle with the pin, used when
-# GitHub cannot be cloned - the repository may be private, and the image carries no credentials.
+# GitHub cannot be cloned or does not have the pin yet - the repository may be private, and the
+# image carries no credentials.
 # origin still points at GitHub afterwards. GIT_TERMINAL_PROMPT=0: a private repository asks for a
 # login, which would hang the image build (no terminal) instead of failing.
 install_macro_updater() {
@@ -224,10 +238,13 @@ install_macro_updater() {
             || return 1
     elif ! GIT_TERMINAL_PROMPT=0 git clone -q "$MACRO_UPDATER_REPO" "$dir"; then
         rm -rf "$dir"
-        [ -n "${MACRO_UPDATER_BUNDLE:-}" ] && [ -f "$MACRO_UPDATER_BUNDLE" ] || return 1
-        echo "GitHub not reachable for the macro updater - using the copy from the image build."
-        git init -q "$dir" && git -C "$dir" fetch -q "$MACRO_UPDATER_BUNDLE" "+refs/*:refs/bundle/*" \
-            && git -C "$dir" remote add origin "$MACRO_UPDATER_REPO" || return 1
+        [ -f "${MACRO_UPDATER_BUNDLE:-}" ] || return 1
+        git init -q "$dir" && git -C "$dir" remote add origin "$MACRO_UPDATER_REPO" || return 1
+    fi
+    if ! git -C "$dir" cat-file -e "$MACRO_UPDATER_COMMIT^{commit}" 2>/dev/null \
+            && [ -f "${MACRO_UPDATER_BUNDLE:-}" ]; then
+        echo "The macro updater's version is not available from GitHub - using the copy from the image build."
+        git -C "$dir" fetch -q "$MACRO_UPDATER_BUNDLE" "+refs/*:refs/bundle/*" || return 1
     fi
     git -C "$dir" checkout -q "$MACRO_UPDATER_COMMIT" || return 1
     # Its installer needs root and takes the user from SUDO_USER, which sudo sets.
@@ -325,6 +342,16 @@ fi
 if [ "$UNINSTALL" = true ]; then
     uninstall_freedi
     exit $?
+fi
+
+# Not with a storage that is nearly full (the same limit as an update at the display,
+# host/updates.py::NEEDED_FREE): packages that fit only in part leave a broken system behind. The
+# image build is left out, its image grows only to what the build needs.
+FREE_MB="$(free_mb "$FREEDI_DIR" "$USER_HOME_DIR" /usr /var/cache/apt)"
+if [ -n "$FREE_MB" ] && [ "$FREE_MB" -lt 500 ] && [ "$VM_IMAGE" != true ] && [ "$IMAGE_BUILD" != true ]; then
+    printf "%b\n" "${RED}Error: only ${FREE_MB} MB of storage are free. FreeDi needs 500 MB.${RST}"
+    printf "%s\n" "Nothing was changed. Delete files, for example old print files in Mainsail, then run this script again."
+    exit 1
 fi
 
 # dialog asks the questions below and git is needed for the repository checks, KIAUH and the
@@ -809,10 +836,13 @@ echo "Setup the toolhead serial path in printer.cfg..."
 
 # Check if serial devices exist
 if [ -d "/dev/serial/by-id" ]; then
-    # Find the first available serial devices that contain "usb-Klipper_rp2040" in the name
-    path=$(ls /dev/serial/by-id/* | grep "usb-Klipper_rp2040" | head -n 1)
+    # The toolhead: exactly one device with "usb-Klipper_rp2040" in the name. With several,
+    # nothing is guessed and printer.cfg stays as it is (P-020).
+    path=$(ls /dev/serial/by-id/* | grep "usb-Klipper_rp2040")
 
-    if [ -n "$path" ]; then
+    if [ "$(printf '%s' "$path" | grep -c .)" -gt 1 ]; then
+        echo "Several RP2040 devices found, printer.cfg is left as it is."
+    elif [ -n "$path" ]; then
         echo "Found serial device: $path"
 
         # Check if the printer.cfg file exists
@@ -1264,6 +1294,14 @@ if [ -f "$REPORT_SCRIPT" ]; then
         && printf '#!/bin/sh\nexec bash "%s" "$@"\n' "$REPORT_COPY" | sudo tee /usr/local/bin/freedi-report >/dev/null \
         && sudo chmod 755 /usr/local/bin/freedi-report \
         || printf "%b\n" "${YLW}Could not create /usr/local/bin/freedi-report (the script is ${REPORT_SCRIPT}).${RST}"
+fi
+
+# The command freedi-setup: the first-time setup in a terminal, for people who cannot see the
+# display. The script is also run by FreeDi's update steps.
+SETUP_COMMAND="${FREEDI_DIR}/FreeDiLCD/system/freedi_setup_command.sh"
+if [ -f "$SETUP_COMMAND" ]; then
+    sudo sh "$SETUP_COMMAND" "$USER_HOME_DIR" "$FREEDI_DIR" \
+        || printf "%b\n" "${YLW}Could not create /usr/local/bin/freedi-setup.${RST}"
 fi
 
 echo "Reloading systemd manager configuration..."

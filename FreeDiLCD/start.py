@@ -33,6 +33,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -45,7 +46,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # the working directory instead (first two path parts), which fits either way.
 LEGACY_DIR = os.path.join(os.path.dirname(HERE), "legacy_v2")
 MIN_PYTHON = (3, 13)
-WIKI = "https://github.com/Phil1988/FreeDi/wiki"
+WIKI = "https://freedi-wiki.github.io/pages/v3/"
 MESSAGE = (
     "FreeDi v3 needs the new FreeDi image (Armbian trixie). "
     "This printer keeps running FreeDi v2.10. How to update: " + WIKI
@@ -188,7 +189,7 @@ def build_id(path=None):
     """Build id from ``BUILD`` beside this file (``release/assemble.py``), else ``""``.
 
     It tells two builds apart that carry the same version name: the beta and the stable release
-    are both ``v3.00``. A lab tree or an older package has no file.
+    were both ``v3.00``. A lab tree or an older package has no file.
     """
     try:
         with open(path or os.path.join(HERE, "BUILD"), encoding="utf-8") as f:
@@ -221,6 +222,19 @@ def run_update_steps():
             log("update steps failed (see above) - starting anyway")
     except Exception as e:  # noqa: BLE001 - see docstring
         log(f"update steps crashed: {e!r} - starting anyway")
+
+
+def follow_macro_updater():
+    """The macro updater to the release's pin (``host/macro_updater.py::follow_pin``), in the
+    background: without internet it must not delay the display."""
+    try:
+        from host import macro_updater, paths, run
+
+        threading.Thread(
+            target=macro_updater.follow_pin, args=(paths.resolve(), log, run.run), daemon=True
+        ).start()
+    except Exception as e:  # noqa: BLE001 - must never stop the start
+        log(f"macro updater not checked: {e!r}")
 
 
 #: Display panel of each model: the 5-inch panel of three models, the 4.3-inch panel of two.
@@ -275,9 +289,10 @@ def layout_id(model, cfg_path=FREEDI_CFG):
 def pick_tft(panel, layout, version, folder=TFT_DIR, extra_names=()):
     """The display firmware for ``panel`` and ``layout`` (see :func:`display_layout`), else None.
 
-    One file per layout, not per model: ``tjc50_landscape_v3.00.tft`` (the 5-inch display of
-    three models), ``tjc43_landscape_v3.00.tft``, ``tjc43_portrait_v3.00.tft``. Chosen like v2
-    does: the name must occur in the file name, and so must the version the gate expects - the
+    One file per layout, not per model: ``tjc50_landscape_v3.01.tft`` (the 5-inch display of
+    three models), ``tjc43_landscape_v3.01.tft``, ``tjc43_portrait_v3.01.tft``. Chosen like v2
+    does: the name must occur in the file name, and so must ``version``, the display version the
+    gate expects (``EXPECTED_VERSION``, not FreeDi's own) - the
     gate compares it with ``boot.rt_fw``, and the handshake secret belongs to that firmware
     state. A substring, not the name split at ``_``: that would break ``q1_pro`` apart.
     ``extra_names`` are tried last (a test file named after the model, see
@@ -337,9 +352,11 @@ def explain_missing_firmware(model, version, cfg_path=FREEDI_CFG, folder=TFT_DIR
 #: A test display firmware from Phil for one user: ``<config>/freedi_display/`` beside
 #: ``freedi.cfg`` - uploaded through Mainsail's config files, no SSH (decision
 #: ``display-flash-erzwingen``, Q-FF2 a, Phil 2026-12-10). Same naming rule as the shipped file
-#: (model and expected version in the name), so a v3.00 test file is ignored by v3.01 by itself.
+#: (model and expected display version in the name), so a test file is ignored by itself once a
+#: FreeDi comes with a newer display firmware.
 #: The sha256 marker flashes it on the next start; deleting it flashes the shipped file back.
 OVERRIDE_DIR_NAME = "freedi_display"
+CLASSIC = "freediclassic"
 
 
 def override_dir(cfg_path=FREEDI_CFG):
@@ -348,9 +365,10 @@ def override_dir(cfg_path=FREEDI_CFG):
 
 
 def pick_display_firmware(
-    model, version, cfg_path=FREEDI_CFG, folder=TFT_DIR, log=None
+    model, version, cfg_path=FREEDI_CFG, folder=TFT_DIR, log=None, skin=CLASSIC
 ):
-    """The ``.tft`` the gate flashes: a test file in ``freedi_display/`` first, else the shipped.
+    """The ``.tft`` the gate flashes: a test file in ``freedi_display/`` first, else the shipped
+    one of ``skin`` (:func:`resolve_skin`).
 
     The test file must be a normal build of ``version`` with that version's handshake secret -
     the gate checks version and answer after the flash like for the shipped one; a wrong one
@@ -381,7 +399,164 @@ def pick_display_firmware(
                 f"display firmware: ignoring {names} in {test_dir} - a test file for layout "
                 f"{'_'.join(found)} must contain {wanted} and '{version}' in its name"
             )
+    if skin != CLASSIC:
+        return pick_skin_tft(*found, version, skin, folder)
     return pick_tft(*found, version, folder)
+
+
+# The skins (P-193): each is a display firmware of its own, made from the FreeDiClassic one, in a
+# folder of its own so that pick_tft can never take one for FreeDiClassic.
+SKIN_DIR_NAME = "skins"
+SKIN_TRIES = 3
+SKIN_TRIES_NAME = "display_skin_tries.json"
+
+
+def pick_skin_tft(panel, layout, version, skin, folder=TFT_DIR):
+    """The shipped display firmware of ``skin`` (``..._<skin>.tft``), else None."""
+    folder = os.path.join(folder, SKIN_DIR_NAME)
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return None
+    for name in names:
+        low = name.lower()
+        if low.endswith(f"_{skin}.tft") and f"{panel}_{layout}_{version}".lower() in low:
+            return os.path.join(folder, name)
+    return None
+
+
+def _has_page_data(skin, lid):
+    """Whether the core has the pages of ``skin``: without them it would try to draw them itself."""
+    import importlib.util
+
+    from seitenbau import live
+
+    return importlib.util.find_spec("seitenbau." + live.page_data_module(skin, lid)) is not None
+
+
+def skins_there(model, version, folder=TFT_DIR, cfg_path=FREEDI_CFG):
+    """The skins besides FreeDiClassic this printer can switch to, for the page ``design``. None
+    while a test file in ``freedi_display/`` decides: a choice would restart and change nothing."""
+    from seitenbau.style import SKINS
+
+    found = display_layout(model, cfg_path)
+    test = pick_display_firmware(model, version, cfg_path, folder)
+    if found is None or (test is not None and os.path.dirname(test) == override_dir(cfg_path)):
+        return []
+    return [
+        s for s in SKINS
+        if s != CLASSIC and pick_skin_tft(*found, version, s, folder) and _has_page_data(s, "_".join(found))
+    ]
+
+
+def _skin_tries(state_dir, sha):
+    """How many flashes of the file ``sha`` have begun."""
+    import json
+
+    try:
+        known = json.loads((pathlib.Path(state_dir) / SKIN_TRIES_NAME).read_text(encoding="utf-8"))
+        return int(known["tries"]) if known["sha256"] == sha else 0
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+
+
+def _keep_skin_tries(stamp, sha, tries):
+    """Write the count; False if that does not work - the marker lies in the same folder, so it
+    could not be kept either, and every start would flash the skin again."""
+    import json
+
+    path = stamp.state_dir / SKIN_TRIES_NAME
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"sha256": sha, "tries": tries}) + "\n", encoding="utf-8")
+        stamp.own(tmp)
+        os.replace(tmp, path)
+    except OSError as e:
+        log(f"{path}: cannot write ({e!r})")
+        return False
+    return True
+
+
+def resolve_skin(model, version, cfg_path=FREEDI_CFG, folder=TFT_DIR, log=log):
+    """The skin for this start. Decided once: the pages the core draws (``--skin``) and the file the
+    gate flashes must be of the same skin, or every image on the display is a wrong one.
+
+    - A test file in ``freedi_display/`` decides itself, by its name: ``..._obsidian.tft`` is Obsidian.
+    - ``skin`` in ``freedi.cfg``, if the package has its file and pages for this display. If not,
+      FreeDiClassic; the key stays, so the skin comes back with a version that has it.
+    - A file that is not listed in ``DISPLAY_FIRMWARE.json`` or differs from it is not flashed:
+      FreeDiClassic instead. If that one is damaged too, the skin on the display stays.
+    - Where neither marker nor count can be written, nothing is flashed: the skin on the display stays.
+    - A file larger than the display: ``make_startup`` puts the key back and starts FreeDi again.
+    - After ``SKIN_TRIES`` flashes that never ended with the right answer: FreeDiClassic, and the
+      key goes back too. An interrupted flash (power, restart) is simply tried again before that.
+    """
+    found = display_layout(model, cfg_path)
+    if found is None:
+        return CLASSIC
+    from seitenbau import display_stamp
+    from seitenbau.style import SKINS
+
+    # A flash that ended well clears the count, else the third change to the same skin was refused.
+    marker = display_stamp.for_printer(pathlib.Path(folder), log)
+    done = marker.recorded()
+    if done and _skin_tries(marker.state_dir, done):
+        _keep_skin_tries(marker, done, 0)
+    lid = "_".join(found)
+    wanted = (cfg_value("skin", cfg_path) or CLASSIC).lower()
+    test = pick_display_firmware(model, version, cfg_path, folder)
+    if test is not None and os.path.dirname(test) == override_dir(cfg_path):
+        for skin in SKINS:
+            if skin != CLASSIC and test.lower().endswith(f"_{skin}.tft") and _has_page_data(skin, lid):
+                return skin
+        return CLASSIC
+    classic = pick_tft(*found, version, folder)
+
+    def instead():
+        """FreeDiClassic - unless its file is damaged and the display carries a skin we know."""
+        if classic is None or not display_stamp.damaged(pathlib.Path(classic)):
+            return CLASSIC
+        log(f"display firmware: {classic} is damaged (sha256)")
+        return on_display or CLASSIC
+
+    on_display = _skin_on_display(done, found, version, folder)
+    if wanted == CLASSIC:
+        if on_display and not _keep_skin_tries(marker, done, 0):
+            log(f"display design {wanted!r}: not flashing, {on_display!r} stays")
+            return on_display
+        shown = classic is not None and done == display_stamp.file_sha256(pathlib.Path(classic))
+        return CLASSIC if shown else instead()
+    tft = pick_skin_tft(*found, version, wanted, folder) if wanted in SKINS else None
+    if tft is None or not _has_page_data(wanted, lid):
+        log(f"display design {wanted!r}: no display firmware {version} for {lid} - using {CLASSIC}")
+        return CLASSIC
+    sha = display_stamp.listed_sha256(pathlib.Path(tft))
+    if sha is None or (done != sha and display_stamp.damaged(pathlib.Path(tft))):
+        log(f"display design {wanted!r}: {tft} does not match {display_stamp.INFO_NAME} (sha256) - not using it")
+        return instead()
+    tries = _skin_tries(marker.state_dir, sha)
+    if done != sha and not _keep_skin_tries(marker, sha, tries):
+        log(f"display design {wanted!r}: not flashing, {on_display or CLASSIC!r} stays")
+        return on_display or CLASSIC
+    if done != sha and tries >= SKIN_TRIES:
+        log(f"display design {wanted!r}: {SKIN_TRIES} flashes did not succeed - back to {CLASSIC}")
+        set_cfg_value("skin", CLASSIC, cfg_path, log)
+        (marker.state_dir / SKIN_TRIES_NAME).unlink()     # chosen again, it gets its tries again
+        return CLASSIC
+    return wanted
+
+
+def _skin_on_display(done, found, version, folder):
+    """The skin whose file the marker names (``done``), None for FreeDiClassic or an unknown one."""
+    from seitenbau import display_stamp
+    from seitenbau.style import SKINS
+
+    for skin in SKINS:
+        tft = None if skin == CLASSIC else pick_skin_tft(*found, version, skin, folder)
+        if tft and done and done == display_stamp.listed_sha256(pathlib.Path(tft)) and _has_page_data(skin, "_".join(found)):
+            return skin
+    return None
 
 
 def flash_display_requested(cfg_path=FREEDI_CFG):
@@ -399,20 +574,25 @@ def clear_flash_display(cfg_path=FREEDI_CFG, log=log):
     the key again to retry. Written like the menus write ``freedi.cfg`` (atomic, owner kept -
     FreeDi.service runs as root).
     """
+    set_cfg_value("flash_display", "False", cfg_path, log, " (the requested display flash started)")
+
+
+def set_cfg_value(key, value, cfg_path=FREEDI_CFG, log=log, why=""):
+    """Write one key of ``freedi.cfg`` like the menus do."""
     from host import printer_config
 
     path = pathlib.Path(cfg_path)
     try:
         text = path.read_text(encoding="utf-8")
-        new = printer_config.set_freedi_option(text, "flash_display", "False")
+        new = printer_config.set_freedi_option(text, key, value)
         if new is None:
-            log(f"{cfg_path}: no [freedi] section - flash_display not cleared")
+            log(f"{cfg_path}: no [freedi] section - {key} not written")
             return
         if new != text:
             printer_config._write_text(path, new)
-            log("freedi.cfg: flash_display=False (the requested display flash started)")
+            log(f"freedi.cfg: {key}={value}{why}")
     except OSError as e:
-        log(f"{cfg_path}: cannot clear flash_display ({e!r})")
+        log(f"{cfg_path}: cannot write {key} ({e!r})")
 
 
 # Display model detection, as v2.10 does it (``FreeDiLCD/lcd.py``: ``detect_and_set_baudrate``,
@@ -556,6 +736,19 @@ DETECT_ROUNDS = 3
 DETECT_PAUSE_S = 2.0
 
 
+def display_port(cfg_path=FREEDI_CFG):
+    """``(open_port, baud)`` of the display as ``freedi.cfg`` says; ``open_port(rate)`` opens it."""
+    import serial  # pyserial from klippy-env; never on an old system (start_v3 only)
+
+    name = cfg_value("serial_port", cfg_path) or "/dev/ttyS1"
+    baud = cfg_value("baudrate", cfg_path)
+
+    def open_port(rate):
+        return serial.Serial(name, rate, timeout=0.2, write_timeout=2, exclusive=True)
+
+    return open_port, int(baud) if baud and baud.isdigit() else 921600
+
+
 def detect_model(
     cfg_path=FREEDI_CFG,
     open_port=None,
@@ -582,14 +775,7 @@ def detect_model(
     baud = cfg_value("baudrate", cfg_path)
     target = int(baud) if baud and baud.isdigit() else 921600
     if open_port is None:
-        import serial  # pyserial from klippy-env; never on an old system (start_v3 only)
-
-        port_name = cfg_value("serial_port", cfg_path) or "/dev/ttyS1"
-
-        def open_port(rate):
-            return serial.Serial(
-                port_name, rate, timeout=0.2, write_timeout=2, exclusive=True
-            )
+        open_port, target = display_port(cfg_path)
 
     display_type = None
     for attempt in range(1, max(1, rounds) + 1):
@@ -618,6 +804,70 @@ def detect_model(
             "or restart FreeDi"
         )
     return found or model
+
+
+#: The layout the user confirmed before the first flash (:func:`ask_mounting`), in FreeDi's state
+#: folder. The wizard then leaves out its own question. ``display_layout`` alone does not say that:
+#: the wizard page and the settings write it too.
+CONFIRMED_NAME = "display_layout_confirmed"
+
+
+def ask_mounting(model, cfg_path=FREEDI_CFG, folder=TFT_DIR, open_port=None, log=log):
+    """Before the first flash of a 4.3-inch display: let the user confirm its position there
+    (``host/mounting_question.py``; decision ``modell-lage-vor-flash``, issue 391).
+
+    Only while ``printer_model`` is unknown, ``display_layout`` is empty and the display is about to
+    be flashed - so never on a printer that is set up. The answer goes to ``display_layout`` also
+    when it is the guessed model's own position: the wizard may set the other model afterwards, and
+    an empty key would then turn the display. No answer changes nothing.
+    """
+    if (cfg_value("printer_model", cfg_path) or "unknown").lower() != "unknown":
+        return
+    if cfg_value("display_layout", cfg_path) or PANELS.get((model or "").lower()) != "tjc43":
+        return
+    from host import mounting_question, paths, printer_config
+    from seitenbau import display_stamp
+    from seitenbau.handshake_live import EXPECTED_VERSION
+
+    if not all(pick_tft("tjc43", way, EXPECTED_VERSION, folder) for way in PANEL_LAYOUTS["tjc43"]):
+        return
+    tft = pick_display_firmware(model, EXPECTED_VERSION, cfg_path, folder)
+    stamp = display_stamp.for_printer(pathlib.Path(tft), log, force=flash_display_requested(cfg_path))
+    if stamp.current():
+        return
+    baud = 921600
+    if open_port is None:
+        open_port, baud = display_port(cfg_path)
+    answer = mounting_question.ask(open_port, baud, display_layout(model, cfg_path)[1], log)
+    if answer is None:
+        return
+    set_cfg_value("display_layout", answer, cfg_path, log, " (confirmed on the display)")
+    if cfg_value("display_layout", cfg_path) != answer:
+        return
+    try:
+        printer_config._mkdir_owned(stamp.state_dir, paths.resolve())
+        marker = stamp.state_dir / CONFIRMED_NAME
+        marker.write_text(answer + "\n", encoding="utf-8")
+        stamp.own(marker)
+    except OSError as e:
+        log(f"display position: cannot remember the answer ({e!r}), the wizard asks again")
+
+
+def mounting_confirmed(cfg_path=FREEDI_CFG, state_dir=None):
+    """Whether the wizard may leave out ``wz_lage``: confirmed before the flash, still the same, and
+    the first setup is not finished. After that the marker goes, so a later wizard asks again."""
+    from host import paths
+    from seitenbau import cfgwerte
+
+    marker = pathlib.Path(state_dir or paths.resolve().state) / CONFIRMED_NAME
+    try:
+        layout = marker.read_text(encoding="utf-8").strip()
+        if not cfgwerte.wizard_pending({k: cfg_value(k, cfg_path) or "" for k in ("wizard", "printer_model")}):
+            marker.unlink()
+            return False
+    except OSError:
+        return False
+    return layout == (cfg_value("display_layout", cfg_path) or "").lower()
 
 
 class BridgeProcess:
@@ -716,7 +966,7 @@ class BridgeProcess:
             pass
 
 
-def make_startup(bridge, cfg_path=FREEDI_CFG, model=None):
+def make_startup(bridge, cfg_path=FREEDI_CFG, model=None, skin=CLASSIC):
     """``live.main``'s hook: the handshake gate with the real display flash, or None.
 
     ``model`` is what ``detect_model`` found before the bridge took the port (the display's own
@@ -732,10 +982,10 @@ def make_startup(bridge, cfg_path=FREEDI_CFG, model=None):
 
     def build(link, log):
         from seitenbau import display_stamp
-        from seitenbau.handshake_live import EXPECTED_VERSION
+        from seitenbau.handshake_live import EXPECTED_VERSION, FREEDI_VERSION
         from seitenbau.startup import FoundFirmware, Startup
 
-        current = {"stamp": None}
+        current = {"stamp": None, "shipped": True}
 
         def find():
             """The file for the model as it is now, with origin and sha256 marker, else None."""
@@ -745,7 +995,7 @@ def make_startup(bridge, cfg_path=FREEDI_CFG, model=None):
             model_now = model if model and model.lower() != "unknown" else None
             model_now = model_now or cfg_value("printer_model", cfg_path)
             tft = pick_display_firmware(
-                model_now, EXPECTED_VERSION, cfg_path, TFT_DIR, log=log
+                model_now, EXPECTED_VERSION, cfg_path, TFT_DIR, log=log, skin=skin
             )
             if tft is None:
                 log(explain_missing_firmware(model_now, EXPECTED_VERSION, cfg_path, TFT_DIR))
@@ -755,16 +1005,60 @@ def make_startup(bridge, cfg_path=FREEDI_CFG, model=None):
             )
             current["stamp"] = stamp
             test_file = os.path.dirname(tft) == override_dir(cfg_path)
+            current["shipped"] = not test_file
             return FoundFirmware(pathlib.Path(tft), "test" if test_file else "shipped", stamp)
 
         found = find()
 
         def flash_started():
-            # A forced flash is used up by the attempt (see clear_flash_display).
+            """Right before a flash; False stops it."""
+            stamp = current["stamp"]
+            if stamp is not None and display_stamp.damaged(stamp.tft):
+                log(f"display firmware: {stamp.tft} is damaged (sha256 differs from "
+                    f"{display_stamp.INFO_NAME}) - not flashing. Install FreeDi again.")
+                if skin != CLASSIC and stamp.recorded() == stamp.sha256:
+                    # The marker is wrong: this skin is not on the display. The next start sees the
+                    # damaged file and takes FreeDiClassic.
+                    stamp.marker.unlink()
+                return False
+            shipped_skin = stamp is not None and skin != CLASSIC and current["shipped"]
+            if shipped_skin and not _keep_skin_tries(
+                stamp, stamp.sha256, _skin_tries(stamp.state_dir, stamp.sha256) + 1
+            ):
+                log(f"display design {skin!r}: not flashing")
+                return False
+            if stamp is not None and stamp.recorded() not in (None, stamp.sha256):
+                # Another file goes on now: from here the marker is wrong. Two skins have the same
+                # version and handshake, so after an interrupted change back to the old skin only
+                # the marker can tell the gate that the display does not carry it any more.
+                try:
+                    stamp.marker.unlink()
+                except OSError as e:
+                    log(f"{stamp.marker}: cannot remove ({e!r})")
+                    if shipped_skin:
+                        return False
+            if stamp is not None and stamp.force:
+                # A forced flash is used up by the attempt (see clear_flash_display).
+                stamp.force = False
+                clear_flash_display(cfg_path, log)
+            return True
+
+        def flash_refused():
+            """The file is larger than the display; nothing was written and the marker still holds."""
             stamp = current["stamp"]
             if stamp is not None and stamp.force:
                 stamp.force = False
                 clear_flash_display(cfg_path, log)
+            wanted = (cfg_value("skin", cfg_path) or CLASSIC).lower()
+            if CLASSIC in (skin, wanted) or not current["shipped"]:
+                return
+            set_cfg_value("skin", CLASSIC, cfg_path, log, f" ({skin} does not fit into the display)")
+            if (cfg_value("skin", cfg_path) or CLASSIC).lower() == CLASSIC:
+                # The core of this start draws the pages of the design, so FreeDiClassic needs a new
+                # one. Only with the key written: else every start would end here again.
+                from host import wizard
+
+                wizard.restart_process(0)
 
         import serial  # pyserial from klippy-env
 
@@ -773,6 +1067,7 @@ def make_startup(bridge, cfg_path=FREEDI_CFG, model=None):
         return Startup.build(
             link,
             expected_version=EXPECTED_VERSION,
+            shown_version=FREEDI_VERSION,
             tft=found.tft if found else None,
             tft_origin=found.origin if found else "shipped",
             find_tft=find,
@@ -790,21 +1085,27 @@ def make_startup(bridge, cfg_path=FREEDI_CFG, model=None):
             # flash_display: True flashes even a matching one (decision display-flash-erzwingen)
             stamp=found.stamp if found else None,
             flash_started=flash_started,
+            flash_refused=flash_refused,
         )
 
     return build
 
 
-def live_argv(argv, layout="tjc50_landscape"):
+def live_argv(argv, layout="tjc50_landscape", skin=CLASSIC, skins=(), confirmed=False):
     """Command line for ``seitenbau/live.py::main`` in the release.
 
     ``127.0.0.1``: the bridge and Moonraker run on this printer. ``--on-printer``: without it
     ``live`` only logs SHUTDOWN, REBOOT and the WLAN commands instead of running them (that is
     for the live test from the PC) - the release display could then neither shut down, restart
-    nor join a WLAN. ``--layout``: which page data to load (``layout_id``). Extra arguments of
-    the service line are passed on after these.
+    nor join a WLAN. ``--layout`` and ``--skin``: which page data to load (``layout_id``,
+    ``resolve_skin``). ``--skins``: what the page ``design`` offers. ``--mounting-confirmed``:
+    :func:`mounting_confirmed`. Extra arguments of the service line are passed on after these.
     """
-    return [argv[0], "127.0.0.1", "--on-printer", "--layout", layout] + list(argv[1:])
+    chosen = [] if skin == CLASSIC else ["--skin", skin]
+    offered = ["--skins", " ".join(skins)] if skins else []
+    if confirmed:
+        offered.append("--mounting-confirmed")
+    return [argv[0], "127.0.0.1", "--on-printer", "--layout", layout] + chosen + offered + list(argv[1:])
 
 
 def start_v3():
@@ -818,6 +1119,7 @@ def start_v3():
     sys.path.insert(0, HERE)
     os.chdir(HERE)
     run_update_steps()
+    follow_macro_updater()
     from seitenbau import live
 
     # Before the bridge: it owns the display port from then on (exclusive).
@@ -826,15 +1128,30 @@ def start_v3():
     except Exception as e:  # noqa: BLE001 - detection must never stop the start
         log(f"display detection failed: {e}")
         model = None
+    try:
+        ask_mounting(model)
+    except Exception as e:  # noqa: BLE001 - nor may the question
+        log(f"display position: {e!r} - not asked")
     bridge = BridgeProcess(log)
     try:
         if not bridge.start():
             log("bridge did not start - see above")
             return 1
-        sys.argv = live_argv(
-            sys.argv, layout_id(model or cfg_value("printer_model"))
-        )
-        return live.main(make_startup(bridge, model=model))
+        known = model or cfg_value("printer_model")
+        skin, skins = CLASSIC, []
+        try:
+            from seitenbau.handshake_live import EXPECTED_VERSION
+
+            skin, skins = resolve_skin(known, EXPECTED_VERSION), skins_there(known, EXPECTED_VERSION)
+        except Exception as e:  # noqa: BLE001 - a design must never stop the start
+            log(f"display design: {e!r} - using {CLASSIC}")
+        try:
+            confirmed = mounting_confirmed()
+        except Exception as e:  # noqa: BLE001 - then the wizard asks
+            log(f"display position: {e!r}")
+            confirmed = False
+        sys.argv = live_argv(sys.argv, layout_id(known), skin, skins, confirmed)
+        return live.main(make_startup(bridge, model=model, skin=skin))
     finally:
         bridge.stop()
 
@@ -852,10 +1169,25 @@ def no_bytecode(environ=None):
     (os.environ if environ is None else environ)["PYTHONDONTWRITEBYTECODE"] = "1"
 
 
+def terminal_setup():
+    """``freedi-setup``: the first-time setup in a terminal (``host/terminal_setup.py``). Beside
+    the running service - no update steps, no bridge, no legacy fallback."""
+    if not is_new_system():
+        print(MESSAGE)
+        return 1
+    sys.path.insert(0, HERE)
+    os.chdir(HERE)
+    from host import terminal_setup as setup
+
+    return setup.main()
+
+
 def main():
     no_bytecode()
     if "--notify-old-system" in sys.argv[1:]:
         return 0 if notify_old_system() else 1
+    if "--setup" in sys.argv[1:]:
+        return terminal_setup()
     if not is_new_system():
         start_legacy()
         return 1  # only reached if execv failed

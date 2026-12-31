@@ -1,12 +1,18 @@
 {
  "firmware_built": {
-  "freediclassic": "2026-12-22 20:14",
-  "tjc43_landscape/freediclassic": "2026-12-22 20:14",
-  "tjc43_portrait/freediclassic": "2026-12-22 20:14"
+  "freediclassic": "2026-12-30 12:55",
+  "tjc43_landscape/freediclassic": "2026-12-30 12:55",
+  "tjc43_portrait/freediclassic": "2026-12-30 12:55"
  },
  "files": {
-  "tjc43_landscape_v3.00.tft": "937a36c843b0f62ba1c66756d1afa639e82c03ae73bfb4704226abc6927a4477",
-  "tjc43_portrait_v3.00.tft": "d369411ba370201d8fc51e34a33d7287e9a2370041c82c91323e8e1fb614e721",
-  "tjc50_landscape_v3.00.tft": "11426201c0f2da0d31dc9533eb2017bffc4edf4600d9339140786ca92841c43d"
+  "tjc43_landscape_v3.01_obsidian.tft": "18a6c647b3ac128afb2c1373432d94ddf0e2bc0965bfd569c5e040cc0d43da1f",
+  "tjc43_landscape_v3.01_polar.tft": "ff17f2c9416b1dae4b1ba8d6fb37cb46562398c190a80b283be7f04ec5262e85",
+  "tjc43_portrait_v3.01_obsidian.tft": "9ccd985012c217c5b642bdbe25aeb347194ed103edcdeb9d33e1c1c1a69438f4",
+  "tjc43_portrait_v3.01_polar.tft": "010669a1a4905f9484b4e7e5528c073c9208320e8f26b15a67c61790a9de4f18",
+  "tjc50_landscape_v3.01_obsidian.tft": "463970fd0bcbf933d9da37f341cb9e9953e84df6d494d09cae487b53ad51e499",
+  "tjc50_landscape_v3.01_polar.tft": "204d8d5f68840da8a8f1795b689daa5de2b05103aa4bb5b81d64a3b9fe595b5f",
+  "tjc43_landscape_v3.01.tft": "69f0c88c25bf42441bbecf1eda4e3662097791d3c2d6def52905cf6460b485fc",
+  "tjc43_portrait_v3.01.tft": "0ffe3bf69d6f3f830de6eba4212d20dd4ef2c62ce640c08ccc97e5064c39749d",
+  "tjc50_landscape_v3.01.tft": "10f20ef9621754a6f0bb8d6ce603c625bef6a6497d872ca8966c62876a3bfd67"
  }
 }

@@ -7,27 +7,31 @@ assignees: Phil1988
 
 ---
 
-**Describe the bug**
-A clear and concise description of what the bug is.
+<!-- Please attach a FreeDi report. It is the fastest way to find the problem. -->
 
-**Expected behavior**
-If not self self-explanatory, add a clear and concise description of what you expected to happen.
+**How to make the FreeDi report**
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error
+1. Right after the problem, before you restart if possible, log in with SSH: `ssh mks@<printer address>`
+2. Run `freedi-report` (command not found? Run `bash ~/FreeDi/FreeDiLCD/system/freedi_report.sh`)
+3. After about half a minute it names one file, `freedi-report-….tar.gz`, in the home folder of `mks`. Copy it to your PC (WinSCP or `scp`) and attach it here.
 
-**Screenshots or picture**
-If applicable, add screenshots to help explain your problem.
+More help: [Report a problem](https://freedi-wiki.github.io/pages/v3/report-a-problem/)
 
-**Console output**
-If applicable, add the debug console output here (here is a [how to](https://github.com/Phil1988/FreeDi/wiki/Bugs!))
+The script removes Wi-Fi passwords, the API key and values that look like a password or token. It adds no G-code files and no photos. It does contain logs, network names and IP addresses, and logs can quote file names and your printer configuration. **Issues are public:** you can unpack the file and look into it before you attach it.
 
-**Base (please complete the following information):**
- - Printer model: [eg. X-Plus 3]
- - X3seriesLCD firmware version: [e.g. v1.00 stable]
- - Source: [eg. self configured or FreeDi image]
- - Mainboard: [eg. stock Mainboard X-4 / other]
+**Your printer (please fill in)**
+
+- Printer model (X-Smart 3, X-Plus 3, X-Max 3, Q1 Pro, Plus4):
+- FreeDi version (Info page on the display):
+- QIDI Box (yes / no):
+- Installed from (FreeDi image / own system):
+
+**What happened**
+
+- What I did (which page, which button, in which order):
+- What I expected:
+- What happened:
+- Date and time, so we find it in the log:
+
+**Photo of the screen or video**
+If applicable, add a photo of the display (a phone photo is fine). A short video helps when something is slow or flickers.

@@ -269,6 +269,8 @@ class MmuConfig:
     filament_heater: str = ""
     extruder_to_nozzle: float | None = None
     gate_parking: float | None = None
+    #: Klipper's limit of the hotend: a target above it is refused.
+    extruder_max_temp: float | None = None
     vendor: str = ""
     unload_margin: float | None = None
     #: Happy Hare v4.2 only: the first unit (``box1`` on the X-Max3) and its preload limits,
@@ -507,6 +509,7 @@ def _build_config(settings: Mapping[str, Any]) -> MmuConfig:
             filament_heater=_first(machine.get("filament_heater"), machine.get("filament_heaters")),
             extruder_to_nozzle=_number(_toolhead_section(settings).get("toolhead_extruder_to_nozzle")),
             gate_parking=_abs(_number(params.get("gate_parking_distance"))),
+            extruder_max_temp=_number((settings.get("extruder") or {}).get("max_temp")),
             vendor=str(machine.get("vendor") or ""),
             unload_margin=_number(params.get("toolhead_unload_safety_margin")),
             unit=unit,
@@ -528,6 +531,7 @@ def _build_config(settings: Mapping[str, Any]) -> MmuConfig:
         filament_heater=_first(machine.get("filament_heater"), machine.get("filament_heaters")),
         extruder_to_nozzle=_number(mmu.get("toolhead_extruder_to_nozzle")),
         gate_parking=_abs(_number(mmu.get("gate_parking_distance"))),
+        extruder_max_temp=_number((settings.get("extruder") or {}).get("max_temp")),
         vendor=str(machine.get("mmu_vendor") or ""),
         unload_margin=_number(mmu.get("toolhead_unload_safety_margin")),
     )

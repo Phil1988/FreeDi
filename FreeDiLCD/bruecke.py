@@ -47,6 +47,10 @@ sys.path.insert(1, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from host.thumbnail import colpic
 
 PORT_TCP = 8791
+#: How long the bridge stays at most after a stop signal while FreeDi is still connected. It ends
+#: with FreeDi's connection; this only counts if that never closes. Above ``seitenbau/live.py``'s
+#: ``STOP_LIMIT_S`` and far below systemd's 90 s.
+LINGER_S = 20.0
 PORT_VORSCHAU = 8792
 
 
@@ -266,6 +270,21 @@ def main() -> int:
     )
     owner.open()
     owner.ser.reset_input_buffer()
+    connected: list[bool] = []
+
+    def stop(*_signal) -> None:
+        # systemd sends the stop signal to the whole service at once (`FreeDi.service`:
+        # KillSignal=SIGINT). FreeDi still has to draw the shutdown page through the bridge then
+        # (P-187), so the bridge goes on until FreeDi disconnects. No lock in here; without a
+        # handler the alarm ends the process even if it hangs.
+        if not connected:
+            os._exit(0)
+        signal.setitimer(signal.ITIMER_REAL, LINGER_S)
+
+    # Only as FreeDi's child (`start.py`). Started by hand, Ctrl+C ends the bridge at once.
+    if args.state_file and hasattr(signal, "setitimer"):
+        signal.signal(signal.SIGINT, stop)
+        signal.signal(signal.SIGTERM, stop)
     if hasattr(signal, "SIGUSR1"):  # not on Windows, where the bridge never runs for real
         signal.signal(signal.SIGUSR1, owner.request_release)
         signal.signal(signal.SIGUSR2, owner.request_reclaim)
@@ -283,6 +302,7 @@ def main() -> int:
             conn.close()
             continue
         break
+    connected.append(True)
     print(f"verbunden mit {ip}", flush=True)
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     ende = threading.Event()
